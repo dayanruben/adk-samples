@@ -158,6 +158,7 @@ type Hub struct {
 	stopEpoch                 atomic.Uint64
 	sessionStartSeq           atomic.Uint64
 	desiredMuted              atomic.Bool
+	desiredMutedGen           atomic.Uint64
 	directAudioActive         atomic.Bool
 
 	idleReconnectMu     sync.Mutex
@@ -204,6 +205,8 @@ type Hub struct {
 	vadBuf          []byte
 	vadSilenceBytes int
 	vadListening    bool
+	vadSTTCtx       context.Context
+	vadSTTCancel    context.CancelFunc
 
 	directVADMu           sync.Mutex
 	directVADActive       bool
@@ -236,6 +239,8 @@ type Hub struct {
 	mu                sync.RWMutex
 	observers         map[*observerClient]struct{}
 	host              *hostConn
+	hostEpoch         uint64
+	lastHostID        string
 	framesHostID      string
 	framesConn        *websocket.Conn
 	session           *live.Session
@@ -262,6 +267,10 @@ type Hub struct {
 	hiccupMu      sync.Mutex
 	lastHiccupMsg string
 	lastHiccupAt  time.Time
+
+	nodeReadyMu   sync.RWMutex
+	nodeBinPath   string
+	resolveNodeFn func(string) (string, error)
 
 	turnWorkflowOnce sync.Once
 	turnWorkflow     agent.Agent
@@ -420,6 +429,7 @@ func NewHub(cfg HubConfig) (*Hub, error) {
 		wakeWindowDuration:        defaultWakeWindowDuration,
 	}
 	h.stopEpoch.Store(1)
+	h.desiredMuted.Store(true)
 	h.desktop = desktop.NewState(desktop.WithClock(func() time.Time { return h.clock() }))
 	h.utteranceGate = routing.NewUtteranceGate(h.fastpath, func() time.Time { return h.clock() })
 	ingressAdapter := hubIngressAdapter{h: h}
@@ -1132,6 +1142,8 @@ func (h *Hub) stopAllIfSessionUnchanged(wantStopEpoch, wantStartSeq uint64, reas
 	h.sessionCancel = nil
 	h.directAudioActive.Store(false)
 	h.mode = "idle"
+	h.desiredMuted.Store(true)
+	h.desiredMutedGen.Add(1)
 	h.mu.Unlock()
 
 	if cancel != nil {
@@ -1159,16 +1171,8 @@ func (h *Hub) stopAllIfSessionUnchanged(wantStopEpoch, wantStartSeq uint64, reas
 	h.desktop.Reset()
 	h.setAXControlsUpdatedAt(time.Time{})
 	h.utteranceGate.Reset()
-	h.desiredMuted.Store(true)
 	h.clearPreConnectAudio()
-	h.vadMu.Lock()
-	h.vadListening = false
-	h.vadActive = false
-	h.vadBuf = h.vadBuf[:0]
-	h.vadPreRoll = h.vadPreRoll[:0]
-	h.vadPreRollBytes = 0
-	h.vadSilenceBytes = 0
-	h.vadMu.Unlock()
+	h.resetDirectVoiceVAD()
 	h.resetDirectAudioVAD()
 	h.closeRecorder()
 	h.specMu.Lock()
@@ -1577,4 +1581,31 @@ func (h *Hub) SubmitVoiceFinalForTest(ctx context.Context, text string) {
 	if h.sessionCtx != nil {
 		h.sessionCtx.RecordTurn("user", "voice", strings.TrimSpace(text), turnSeq)
 	}
+}
+
+// checkNodeReady caches a resolved Node.js binary path once found so repeated
+// /api/status polls avoid filesystem lookups, while re-checking whenever Node
+// was previously missing so installing Node fixes readiness live.
+func (h *Hub) checkNodeReady() (bool, string) {
+	h.nodeReadyMu.RLock()
+	cached := h.nodeBinPath
+	resolve := h.resolveNodeFn
+	h.nodeReadyMu.RUnlock()
+	if cached != "" {
+		return true, ""
+	}
+	if resolve == nil {
+		resolve = jscanvas.ResolveNodeBinary
+	}
+	p, err := resolve("")
+	if err == nil && strings.TrimSpace(p) != "" {
+		h.nodeReadyMu.Lock()
+		h.nodeBinPath = p
+		h.nodeReadyMu.Unlock()
+		return true, ""
+	}
+	if err == nil {
+		err = errors.New("Node.js binary not found")
+	}
+	return false, err.Error()
 }

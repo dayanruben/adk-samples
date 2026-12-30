@@ -23,6 +23,11 @@ struct LaunchOptions: Sendable {
 
     var isStandaloneLocalMode: Bool { serverURL == nil }
 
+    var relaunchArguments: [String] {
+        guard let serverURL else { return [] }
+        return ["--server", serverURL.absoluteString]
+    }
+
     static func parse(arguments: [String] = CommandLine.arguments) -> LaunchOptions {
         var serverString: String?
         var forcePair = false
@@ -300,7 +305,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hasAutoStartedVoice = false
     private var hasShownFirstVoiceLiveNotice = false
     private var pendingAPIKeySavedNotice = false
-    private var serverMode = "idle"
+    private var serverMode = "idle" {
+        didSet {
+            if serverMode == "idle" && oldValue != "idle" {
+                BackgroundAXExecutor.clearBackgroundTargetPid()
+            }
+        }
+    }
     private var serverWakeAwake = false
     private var activeActionCount = 0
     private var screenObserver: NSObjectProtocol?
@@ -315,6 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastWorkspaceDedupeKey: String?
     private var vaultRefreshGeneration: UInt64 = 0
     private var vaultRefreshRetryWorkItem: DispatchWorkItem?
+    private var vaultRefreshRestartedForEpisode: Bool = false
     private var captureRestartWorkItem: DispatchWorkItem?
     private var captureRestartAttempts: Int = 0
     private var lastServerPushToTalkSetting: Bool?
@@ -728,6 +740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func finishPermissionsOnboarding() {
         isOnboardingActive = false
         updateStatusBar()
+        let isFirstRun = !UserDefaults.standard.bool(forKey: Self.welcomeNoticeShownDefaultsKey)
         if !userMinimizedHud, !isAnyHudVisible,
            (hudPanel != nil || hudDisplayMode == .window)
         {
@@ -735,13 +748,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showFirstRunWelcomeNoticeIfNeeded()
         }
         pushHostCapabilities()
-        maybeAutoStartVoice()
+        if isFirstRun {
+            // Let the HUD glide in showing Starter Scenarios and the welcome notice on first run
+            // without immediately auto-starting voice over it.
+            hasAutoStartedVoice = true
+        } else {
+            maybeAutoStartVoice()
+        }
     }
 
     private func showFirstRunWelcomeNoticeIfNeeded() {
         guard let hudPanel else { return }
         guard !UserDefaults.standard.bool(forKey: Self.welcomeNoticeShownDefaultsKey) else { return }
         UserDefaults.standard.set(true, forKey: Self.welcomeNoticeShownDefaultsKey)
+        hasAutoStartedVoice = true
         hudPanel.showBriefNotice(
             "Ready here · Click mic or press ⌥Space anytime",
             durationSeconds: 5.0
@@ -787,6 +807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         controller.onEmergencyStop = { [weak self] in
             guard let self else { return }
+            BackgroundAXExecutor.clearBackgroundTargetPid()
             self.hostClient?.sendEmergencyStop()
             self.pttReleaseWorkItem?.cancel()
             self.pttReleaseWorkItem = nil
@@ -905,42 +926,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func isFrontmostBundleDenylisted() -> Bool {
-        guard let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
-            return false
-        }
-        return InputInjector.denylistedBundleIds.contains(bundleId)
-    }
+    private static let maxVaultFilterRefreshRetries = 5
+    private static let vaultFilterSlowRetryIntervalSeconds: TimeInterval = 1.0
 
-    private func refreshFilterAndReleaseSuppression() {
+    private func refreshFilterAndReleaseSuppression(
+        requestImmediateFrameOnRelease: Bool = false,
+        retryCount: Int = 0
+    ) {
         vaultRefreshRetryWorkItem?.cancel()
         vaultRefreshRetryWorkItem = nil
         vaultRefreshGeneration &+= 1
         let gen = vaultRefreshGeneration
+        // Never release suppression or reset the episode latch while !captureStarted:
+        // during a 0.5 s restart wait or stream stall, the prior SCStream may still be
+        // running until start() replaces it (and start() re-audits via this method).
+        guard captureStarted else {
+            return
+        }
         screenCaptureEngine.setEmissionSuppressed(true)
         screenCaptureEngine.stopBurst()
         screenCaptureEngine.refreshContentFilter { [weak self] excludedOK in
             Task { @MainActor [weak self] in
-                guard let self, self.vaultRefreshGeneration == gen else { return }
-                if excludedOK || !self.isFrontmostBundleDenylisted() {
-                    self.screenCaptureEngine.setEmissionSuppressed(false)
+                guard let self, self.vaultRefreshGeneration == gen, self.captureStarted else {
                     return
                 }
-                // Fail-closed: keep emission suppressed while a denylisted app is
-                // still frontmost and retry exclusion in 150 ms.
+                if excludedOK {
+                    self.vaultRefreshRestartedForEpisode = false
+                    self.screenCaptureEngine.setEmissionSuppressed(false)
+                    if requestImmediateFrameOnRelease {
+                        self.screenCaptureEngine.requestImmediateFrame()
+                    }
+                    return
+                }
+                let activeDenylisted = await ScreenCaptureEngine.runningDenylistedBundleIDsToExclude()
+                guard self.vaultRefreshGeneration == gen, self.captureStarted else {
+                    return
+                }
+                if activeDenylisted.isEmpty {
+                    self.vaultRefreshRestartedForEpisode = false
+                    self.screenCaptureEngine.setEmissionSuppressed(false)
+                    if requestImmediateFrameOnRelease {
+                        self.screenCaptureEngine.requestImmediateFrame()
+                    }
+                    return
+                }
+                if retryCount >= Self.maxVaultFilterRefreshRetries && !self.vaultRefreshRestartedForEpisode {
+                    // Fail-closed recovery: allow at most ONE stream restart per failure
+                    // episode without awaiting stopCapture() (start() detaches teardown of
+                    // the old stream so a wedged SCStream can never hang recovery).
+                    self.vaultRefreshRestartedForEpisode = true
+                    self.captureStarted = false
+                    self.pushHostCapabilities()
+                    self.dispatchHudEvent([
+                        "type": "capture_error",
+                        "reason": "filter_refresh_failed",
+                        "error": "Screen capture privacy filter refresh failed; restarting capture stream.",
+                    ])
+                    self.scheduleScreenCaptureRestart(delay: 0.5)
+                    return
+                }
+                // Fail-closed: keep emission suppressed while any frontmost or windowed
+                // denylisted app (on any Space) is not yet excluded. Back off to 1.0 s
+                // after the one stream restart has already been attempted for this episode.
+                let nextDelay: TimeInterval = (retryCount >= Self.maxVaultFilterRefreshRetries)
+                    ? Self.vaultFilterSlowRetryIntervalSeconds
+                    : 0.15
+                let nextRetryCount = min(retryCount + 1, Self.maxVaultFilterRefreshRetries)
                 let retry = DispatchWorkItem { [weak self] in
                     Task { @MainActor [weak self] in
                         guard let self, self.vaultRefreshGeneration == gen else { return }
                         self.vaultRefreshRetryWorkItem = nil
-                        if !self.isFrontmostBundleDenylisted() {
-                            self.screenCaptureEngine.setEmissionSuppressed(false)
-                            return
-                        }
-                        self.refreshFilterAndReleaseSuppression()
+                        self.refreshFilterAndReleaseSuppression(
+                            requestImmediateFrameOnRelease: requestImmediateFrameOnRelease,
+                            retryCount: nextRetryCount
+                        )
                     }
                 }
                 self.vaultRefreshRetryWorkItem = retry
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: retry)
+                DispatchQueue.main.asyncAfter(deadline: .now() + nextDelay, execute: retry)
             }
         }
     }
@@ -948,6 +1011,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func enableVoiceListening(fromPTT: Bool = false, userInitiated: Bool = true) {
         if userInitiated {
             safetyMonitor.resetToActive()
+            if screenCaptureEngine.isStoppedByUser && permissionsManager.screenRecording == .granted {
+                startScreenCapture(userInitiated: true)
+            }
         }
         voiceUnmuteInitiatedByPTT = fromPTT
         pttReleaseWorkItem?.cancel()
@@ -1068,6 +1134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func maybeAutoStartVoice() {
         guard !hasAutoStartedVoice else { return }
+        guard UserDefaults.standard.bool(forKey: Self.welcomeNoticeShownDefaultsKey) else { return }
         guard !pushToTalkController.isEnabled else { return }
         guard permissionsManager.allRequiredGranted else { return }
         guard permissionsManager.microphone != .denied else { return }
@@ -1158,6 +1225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 updateStatusBar()
             }
         } else if msgType == "emergency_stop" {
+            BackgroundAXExecutor.clearBackgroundTargetPid()
             serverMode = "idle"
             serverWakeAwake = false
             screenCaptureEngine.setActingBurst(false)
@@ -1240,8 +1308,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.alertStyle = .critical
                 alert.messageText = "Could not start local ADK Computer Use server"
                 alert.informativeText = error.localizedDescription
-                alert.addButton(withTitle: "OK")
-                alert.runModal()
+                alert.addButton(withTitle: "Retry")
+                alert.addButton(withTitle: "Open Server Log")
+                alert.addButton(withTitle: "Dismiss")
+                let response = alert.runModal()
+                guard !Task.isCancelled else { return }
+                switch response {
+                case .alertFirstButtonReturn:
+                    self.localServerTask = nil
+                    self.launchLocalServer(apiKey: self.apiKeyStore.resolveAPIKey() ?? apiKey)
+                case .alertSecondButtonReturn:
+                    self.openServerLog(nil)
+                default:
+                    break
+                }
             }
         }
     }
@@ -1326,6 +1406,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // 1. PermissionsManager
+        permissionsManager.relaunchArgs = options.relaunchArguments
+        permissionsManager.onOpenSettingsRequested = { [weak self] in
+            self?.openSettings(nil)
+        }
+        permissionsManager.onSpeechRecognitionChanged = { [weak self] in
+            self?.syncLocalSpeechListening()
+        }
         permissionsManager.onPermissionsChanged = { [weak self] snapshot in
             guard let self else { return }
             self.hostClient?.sendPermissions(snapshot)
@@ -1410,6 +1497,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.captureStarted = false
+                self.captureRestartWorkItem?.cancel()
+                self.captureRestartWorkItem = nil
+                if PermissionsManager.isUserStoppedError(error) {
+                    self.captureRestartAttempts = 0
+                    self.pushHostCapabilities()
+                    self.dispatchHudEvent([
+                        "type": "capture_error",
+                        "reason": "user_stopped",
+                        "error": "Screen sharing was stopped from macOS. Start a session or unmute to resume.",
+                    ])
+                    self.updateStatusBar()
+                    return
+                }
                 let message = "Screen capture stopped: \(error.localizedDescription)"
                 if PermissionsManager.isExplicitPermissionError(error) {
                     self.permissionsManager.markScreenRecordingRevoked(reason: message)
@@ -1426,7 +1526,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         screenCaptureEngine.onStreamStalled = { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.permissionsManager.screenRecording == .granted else { return }
+                guard let self,
+                      self.permissionsManager.screenRecording == .granted,
+                      !self.screenCaptureEngine.isStoppedByUser
+                else {
+                    return
+                }
                 self.captureStarted = false
                 self.captureRestartAttempts = 0
                 self.scheduleScreenCaptureRestart(delay: 0.25)
@@ -1440,6 +1545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         safetyMonitor.onEmergencyStop = { [weak self] in
             guard let self else { return }
+            BackgroundAXExecutor.clearBackgroundTargetPid()
             self.hostClient?.sendEmergencyStop()
             self.pttReleaseWorkItem?.cancel()
             self.pttReleaseWorkItem = nil
@@ -1512,6 +1618,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.userMinimizedHud = false
                 self.showActiveHud(glide: false)
             }
+        }
+        safetyMonitor.onGlobalShortcutRegistrationChanged = { [weak self] registered, displayLabel in
+            self?.permissionsManager.updateShortcutRegistration(
+                registered: registered,
+                displayLabel: displayLabel
+            )
         }
         safetyMonitor.onSessionShortcutPressed = { [weak self] in
             self?.pushHudJSON(["type": "session_shortcut", "key": "cmd+d"])
@@ -1702,11 +1814,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
+                // Suppress frame emission synchronously before refreshing SCContentFilter
+                // so a password vault unlocked on the newly active Space can never leak.
+                captureEngine.setEmissionSuppressed(true)
+                captureEngine.invalidateCachedCaptureTarget()
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.workspaceSpaceEpoch &+= 1
-                    self.screenCaptureEngine.invalidateCachedCaptureTarget()
-                    self.screenCaptureEngine.requestImmediateFrame()
+                    self.refreshFilterAndReleaseSuppression(requestImmediateFrameOnRelease: true)
                     self.scheduleWorkspaceLifecycleEvent(spaceChanged: true)
                 }
             }
@@ -1918,8 +2033,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hud.onComposerText = { [weak self] text in
             guard let self else { return }
+            BackgroundAXExecutor.clearBackgroundTargetPid()
             self.safetyMonitor.resetToActive()
             self.safetyMonitor.noteUserCommandSubmitted()
+            if self.screenCaptureEngine.isStoppedByUser && self.permissionsManager.screenRecording == .granted {
+                self.startScreenCapture(userInitiated: true)
+            }
             self.hostClient?.sendUserText(text)
         }
         hud.onConfirmRespond = { [weak self] confirmId, approved, physical in
@@ -1939,8 +2058,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             switch action {
             case "start":
+                if self.screenCaptureEngine.isStoppedByUser && self.permissionsManager.screenRecording == .granted {
+                    self.startScreenCapture(userInitiated: true)
+                }
                 self.hostClient?.sendSessionStart()
             case "stop":
+                BackgroundAXExecutor.clearBackgroundTargetPid()
                 self.hostClient?.sendEmergencyStop()
                 self.hostClient?.sendSessionStop()
                 self.hasAutoStartedVoice = true
@@ -2433,19 +2556,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func emitUserActivityEvent(_ activity: UserActivitySnapshot) {
-        let key = "idle:\(activity.userActive ? 1 : 0):\(activity.composerFocused ? 1 : 0):\(activity.secureInput ? 1 : 0):\(activity.screenLocked ? 1 : 0)"
+        let key = "idle:\(activity.userActive ? 1 : 0):\(activity.pointerOnly ? 1 : 0):\(activity.composerFocused ? 1 : 0):\(activity.secureInput ? 1 : 0):\(activity.screenLocked ? 1 : 0)"
+        var payload: [String: Any] = [
+            "user_active": activity.userActive,
+            "idle_ms": activity.idleMs,
+            "composer_focused": activity.composerFocused,
+            "secure_input": activity.secureInput,
+            "screen_locked": activity.screenLocked,
+        ]
+        if activity.userActive && activity.pointerOnly {
+            payload["reason"] = "mouse_move"
+        }
         emitOSReactiveEvent(
             source: "os:user_idle",
             kind: "opportunity",
             priority: 40,
             dedupeKey: key,
-            payload: [
-                "user_active": activity.userActive,
-                "idle_ms": activity.idleMs,
-                "composer_focused": activity.composerFocused,
-                "secure_input": activity.secureInput,
-                "screen_locked": activity.screenLocked,
-            ],
+            payload: payload,
             allowWhenLocked: true
         )
     }
@@ -2591,6 +2718,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func scheduleScreenCaptureRestart(delay: TimeInterval? = nil) {
         captureRestartWorkItem?.cancel()
+        captureRestartWorkItem = nil
+        guard !screenCaptureEngine.isStoppedByUser else {
+            return
+        }
         guard captureRestartAttempts < Self.maxCaptureRestartAttempts else {
             dispatchHudEvent([
                 "type": "capture_error",
@@ -2605,6 +2736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor [weak self] in
                 guard let self,
                       !self.captureStarted,
+                      !self.screenCaptureEngine.isStoppedByUser,
                       self.permissionsManager.screenRecording == .granted
                 else {
                     return
@@ -2616,22 +2748,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + effectiveDelay, execute: work)
     }
 
-    private func startScreenCapture() {
+    private func startScreenCapture(userInitiated: Bool = false) {
         guard !captureStarted else { return }
+        if !userInitiated && screenCaptureEngine.isStoppedByUser {
+            return
+        }
         captureRestartWorkItem?.cancel()
         captureRestartWorkItem = nil
         captureStarted = true
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.screenCaptureEngine.start()
+                try await self.screenCaptureEngine.start(userInitiated: userInitiated)
                 self.captureRestartAttempts = 0
                 self.overlayManager?.targetDisplayID = self.screenCaptureEngine.currentDisplayID
                 self.pushHostCapabilities()
+                // Never release suppression directly after start(); audit all running
+                // denylisted apps across Spaces first before allowing frame emission.
+                if self.screenCaptureEngine.isEmissionSuppressed || self.vaultRefreshRestartedForEpisode {
+                    self.refreshFilterAndReleaseSuppression(requestImmediateFrameOnRelease: true)
+                }
             } catch {
                 self.captureStarted = false
                 self.pushHostCapabilities()
-                if PermissionsManager.isExplicitPermissionError(error) {
+                if PermissionsManager.isUserStoppedError(error)
+                    || (error as? ScreenCaptureError) == .stoppedByUser
+                {
+                    self.captureRestartAttempts = 0
+                    self.updateStatusBar()
+                } else if PermissionsManager.isExplicitPermissionError(error) {
                     self.permissionsManager.markScreenRecordingRevoked(
                         reason: "Screen capture failed: \(error.localizedDescription)"
                     )

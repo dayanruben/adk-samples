@@ -371,6 +371,7 @@ func (h *Hub) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	wakeMode, wakeWord, wakeAwake := h.wakeHUDState()
+	nodeReady, nodeErr := h.checkNodeReady()
 	resp := map[string]any{
 		"enabled":                 st.Enabled,
 		"backend":                 live.ResolveBackendInfo(st).Backend,
@@ -384,6 +385,10 @@ func (h *Hub) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 		"wake_awake":              wakeAwake,
 		"reactive_funnel_enabled": reactiveFunnelEnabled,
 		"direct_audio":            h.directAudioActive.Load(),
+		"node_ready":              nodeReady,
+	}
+	if nodeErr != "" {
+		resp["node_error"] = nodeErr
 	}
 	if h.isAuthorizedAdmin(r) {
 		hosts, _ := h.listHostsWithConnection()
@@ -643,13 +648,17 @@ func (h *Hub) handleRunCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		errMsg := recorder.ScrubSecrets(err.Error())
+		if live.IsCredentialOrAuthError(err) {
+			errMsg = live.FriendlyHiccupMessage(err)
+		}
 		writeJSON(w, http.StatusInternalServerError, runCommandResponse{
 			OK:        false,
 			Reply:     reply,
 			Steps:     res.Steps,
 			Actions:   acts,
 			Cancelled: false,
-			Error:     recorder.ScrubSecrets(err.Error()),
+			Error:     errMsg,
 		})
 		return
 	}
@@ -716,9 +725,12 @@ func (h *Hub) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 	// Disconnect active host/frames connections if they belonged to the revoked host.
 	h.mu.Lock()
 	var toClose []*websocket.Conn
+	var revokedActive bool
 	if h.host != nil && h.host.hostID == hostID {
+		revokedActive = true
 		toClose = append(toClose, h.host.conn)
 		h.host = nil
+		h.hostEpoch++
 		h.syncHostSafetyLocked()
 		h.desktop.Reset()
 		h.failPendingHostWaitersLocked("host revoked")
@@ -731,6 +743,20 @@ func (h *Hub) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 		h.framesHostID = ""
 	}
 	h.mu.Unlock()
+
+	if revokedActive {
+		h.sttShadowGen.Add(1)
+		h.resetDirectVoiceVAD()
+		h.resetDirectAudioVAD()
+		h.clearPreConnectAudio()
+		h.interrupt("host_revoked", scopeDropConfirms)
+		h.resetCanvasStageWatcher()
+		h.frameMetaSyncMu.Lock()
+		if h.mailbox != nil {
+			h.mailbox.Clear()
+		}
+		h.frameMetaSyncMu.Unlock()
+	}
 
 	for _, c := range toClose {
 		_ = c.Close(StatusAuthFailed, "host revoked")

@@ -15,22 +15,12 @@
 
 ---
 
-This recipe demonstrates a **Decision-Driven JS Canvas** architecture built with Gemini and [ADK Go Workflows](https://pkg.go.dev/google.golang.org/adk/v2/workflow). You speak or type; the agent sees your screen, draws click-through overlays, and drives your Mac, an isolated Chrome CDP sandbox, or Linux. Rather than relying on one slow vision model for every click, four specialized Gemini models collaborate in code mode around one living JavaScript script.
-
-<details>
-<summary>See what it can do (demos &amp; GIFs)</summary>
+This recipe is a real-time **computer-use agent** built with Gemini and [ADK Go Workflows](https://pkg.go.dev/google.golang.org/adk/v2/workflow). You speak or type; it sees your screen, draws click-through overlays, and operates your Mac, an isolated Chrome CDP sandbox, or Linux. Under the hood, it runs in **code mode**: instead of calling one slow vision model for every click, four specialized Gemini models (`gemini-transcribe-live-1`, `gemini-decision-2`, `gemini-3.5-flash-lite`, and `gemini-helium`) collaborate around one living JavaScript script.
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/google/adk-recipes/assets/computer-use/demo-journey.gif" alt="Animated workflow illustration: someone asks the agent to sketch App, API, Cache and DB on a whiteboard and ask Gemini to describe it. The agent draws the four boxes and arrows, captures a screenshot, switches to the Gemini tab, pastes the image and sends the prompt, and Gemini describes the diagram." width="860" />
   <p><em>End-to-end whiteboard-to-Gemini workflow (animated illustration).</em></p>
 </div>
-
-<div align="center">
-  <img src="https://raw.githubusercontent.com/google/adk-recipes/assets/computer-use/mouse-games-demo.gif" alt="Real-time mouse games arena demo showing fast desktop reflexes." width="860" />
-  <p><em>Real-time desktop reflexes on interactive mouse games.</em></p>
-</div>
-
-</details>
 
 > [!NOTE]
 > Sample code for learning and experiments. Not an officially supported Google product.
@@ -59,47 +49,37 @@ Note: on Vertex AI, `gemini-transcribe-live-1` and `gemini-transcribe-1` run on 
 
 </details>
 
+Requests default to Priority billing for lower latency; set `ADK_COMPUTER_USE_SERVICE_TIER=standard` (AI Studio) or `ADK_COMPUTER_USE_VERTEX_PRIORITY=0` (Vertex AI) for standard rates.
+
 ### 2. Install & run
 
-**macOS** (downloads recipe, builds app + server + CLI; prompts for your key if unset; toggle with `Option+Space`):
+**macOS** (builds app + server + CLI; prompts for your key if unset; toggle with `Option+Space`):
 
 ```bash
 git clone --depth 1 --filter=blob:none --sparse https://github.com/google/adk-recipes.git && cd adk-recipes && git sparse-checkout set core/go/computer-use && ./core/go/computer-use/macos/build-app.sh
 ```
 
-**Linux or Chrome sandbox** (installs directly with Go; UI at `http://127.0.0.1:4848/`):
+**Linux or Chrome sandbox** (UI at `http://127.0.0.1:4848/`, pair at `:4848/#setup`):
 
 ```bash
 go install github.com/google/adk-recipes/core/go/computer-use/cmd/adk-computer-use@main
 adk-computer-use serve
-
-# Second terminal: isolated Chrome sandbox OR Linux desktop (pair at :4848/#setup)
-adk-computer-use host sandbox --fixture /2048
-adk-computer-use host linux --overlay
+adk-computer-use host sandbox --fixture /2048   # second terminal (or: host linux --overlay)
+adk-computer-use run "Play 2048 for 20 seconds" # third terminal
 ```
 
-Verify your install, credentials, live LLM auth, and OS permissions (dry-run by default; add `--apply` to apply recommended fixes or open macOS Privacy panes):
+Verify credentials and OS permissions with `adk-computer-use doctor` (add `--apply`, or `doctor permissions --apply` to open OS panes).
 
-```bash
-adk-computer-use doctor                 # dry-run check (Node, Chrome, credentials, live LLM auth)
-adk-computer-use doctor --apply         # create dirs (0700), tighten/save api_key (0600, macOS app), re-verify
-adk-computer-use doctor permissions     # dry-run OS permission check
-adk-computer-use doctor permissions --apply
-```
+### 3. Headless runs & coding-agent skill
 
-### 3. Headless runs, UX studies, and coding-agent skill
-
-Drive any URL headlessly for CI or UX studies (returns JSON; saves replays under `~/.local/share/adk-computer-use/recordings/`):
+Drive any URL headlessly for CI or UX studies (pass `--record-session` or set `ADK_COMPUTER_USE_RECORD_SESSION=1` to save replays under `~/.local/share/adk-computer-use/recordings/`):
 
 ```bash
 adk-computer-use host sandbox --fixture https://your-app.local --headless
-adk-computer-use run --json "Sign up, create a project, and note any confusing UI steps"
-adk-computer-use run --point-only --json "Point to the Compose button"
-adk-computer-use run --dry-run --json "Draft a reply to Ana"
-adk-computer-use stop
+adk-computer-use run --json "Sign up, create a project, and note any confusing UI steps"   # also --point-only, --dry-run, or stop
 ```
 
-Install the [bundled skill](skills/computer-use/SKILL.md) so a coding agent can drive it directly:
+Or install the [bundled skill](skills/computer-use/SKILL.md) so a coding agent can drive it directly:
 
 ```bash
 npx skills add google/adk-recipes --skill computer-use
@@ -141,7 +121,7 @@ for (const [item, cost] of [["Taxi", "42.10"], ["Hotel", "310.00"], ["Lunch", "1
 await click({ x: 850, y: 89, verify: true });
 ```
 
-**3. Standing rule (event-driven autonomy).** `gemini-helium` leaves a dormant stage; when pixels or controls change, the Stage Watcher wakes `gemini-decision-2` (~140 ms) to fire it without calling the planner:
+**3. Standing rule (event-driven autonomy).** `gemini-helium` leaves a dormant stage (or a `[watch=on_change]` co-pilot plan); when pixels or controls change, the Stage Watcher wakes `gemini-decision-2` (~140 ms) to fire matching stages directly or wake a `PointOnly` overlay pass when no stage applies:
 
 ```js
 // @stage:retry [risk=low] when: an error banner is visible
